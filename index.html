@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chess Atlas: your record by country</title>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/d3-array@3.2.4/dist/d3-array.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/d3-geo@3.1.1/dist/d3-geo.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.26.4/babel.min.js"></script>
+  <style>
+    body {
+      background: #262421;
+      color: #eceae7;
+      font-family: Montserrat, system-ui, sans-serif;
+      font-variant-numeric: tabular-nums
+    }
+
+    .card {
+      background: #3c3934;
+      border-radius: 8px
+    }
+
+    .field {
+      background: #262421;
+      border: 1px solid #57534c;
+      border-radius: 6px;
+      padding: .6rem .75rem
+    }
+
+    :focus-visible {
+      outline: 2px solid #81b64c;
+      outline-offset: 2px
+    }
+
+    path.c {
+      transition: fill .25s
+    }
+  </style>
+</head>
+
+<body>
+  <div id="root"></div>
+  <script type="text/plain" id="app">
+const { useState, useEffect, useMemo, useRef } = React;
+declare const d3: any, topojson: any;
+
+type Result = "w" | "d" | "l";
+type Game = { opp: string; res: Result };
+type Stat = { code: string; p: number; w: number; d: number; l: number; parts: Record<string, number> };
+type Mode = "played" | "winrate" | "wins" | "losses";
+
+const API = "https://api.chess.com/pub";
+const CACHE = "chessAtlas.countries.v1";
+const DRAWS = ["agreed","repetition","stalemate","insufficient","50move","timevsinsufficient"];
+const LOSSES = ["checkmated","timeout","resigned","lose","abandoned","kingofthehill","threecheck","bughousepartnerlose"];
+const UK = ["GB","XE","XS","XW"];
+const NAMES: Record<string,string> = { XX:"International", EU:"European Union", XE:"England", XS:"Scotland", XW:"Wales", XC:"Catalonia", XK:"Kosovo", "??":"Unknown" };
+const regions = new Intl.DisplayNames(["en"], { type: "region" });
+const nameOf = (c: string) => { if (NAMES[c]) return NAMES[c]; try { return regions.of(c) || c; } catch { return c; } };
+const rate = (s: Stat) => s.p ? (100 * s.w) / s.p : 0;
+
+const Flag = ({ code }: { code: string }) => /^[A-Z]{2}$/.test(code) && code !== "XX"
+  ? <img className="inline w-6 h-4 object-cover rounded-sm mr-2" alt="" src={`https://flagcdn.com/w40/${({XE:"gb-eng",XS:"gb-sct",XW:"gb-wls",XC:"es-ct"} as any)[code] || code.toLowerCase()}.png`} onError={e => (e.currentTarget.style.visibility = "hidden")} />
+  : <span className="inline-block w-6 mr-2">🌐</span>;
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+async function getJSON(url: string, signal: AbortSignal): Promise<any> {
+  for (let i = 0; ; i++) {
+    let res: Response | undefined;
+    try { res = await fetch(url); } catch (e) { if (signal.aborted || i >= 5) throw e; }
+    if (signal.aborted) throw new Error("aborted");
+    if (res?.ok) return res.json();
+    if (res && (res.status === 404 || res.status === 410)) throw Object.assign(new Error("Not found"), { missing: true });
+    if (i >= 5) throw new Error(`Chess.com request failed (${res?.status ?? "network"}). Wait a minute and try again.`);
+    const retry = Number(res?.headers.get("Retry-After")) * 1000;
+    await sleep(retry || 1000 * 2 ** i + Math.random() * 500);
+    if (signal.aborted) throw new Error("aborted");
+  }
+}
+async function pool<T>(items: T[], size: number, fn: (x: T) => Promise<void>) {
+  let i = 0;
+  await Promise.all(Array.from({ length: size }, async () => { while (i < items.length) await fn(items[i++]); }));
+}
+const loadCache = (): Record<string,string> => { try { return JSON.parse(localStorage.getItem(CACHE) || "{}"); } catch { return {}; } };
+const saveCache = (c: object) => { try { localStorage.setItem(CACHE, JSON.stringify(c)); } catch {} };
+
+function useAnalysis() {
+  const [games, setGames] = useState<Game[]>([]);
+  const [countries, setCountries] = useState<Record<string,string>>({});
+  const [status, setStatus] = useState({ busy: false, text: "", done: 0, total: 0, error: "", note: "" });
+  const ctrl = useRef<AbortController>();
+
+  async function run(raw: string, months: number) {
+    ctrl.current?.abort();
+    const ac = (ctrl.current = new AbortController()), sig = ac.signal;
+    const user = raw.trim().toLowerCase();
+    const set = (p: Partial<typeof status>) => { if (!sig.aborted) setStatus(s => ({ ...s, ...p })); };
+    setGames([]); setCountries({});
+    set({ busy: true, text: "Fetching archives...", done: 0, total: 0, error: "", note: "" });
+    try {
+      if (!/^[a-z0-9_-]+$/.test(user)) throw new Error("Usernames use only letters, numbers, - and _.");
+      let { archives } = await getJSON(`${API}/player/${user}/games/archives`, sig);
+      if (months) {
+        const d = new Date(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - months + 1);
+        const cut = d.toISOString().slice(0, 7).replace("-", "/");
+        archives = archives.filter((u: string) => u.slice(-7) >= cut);
+      }
+      const all: Game[] = []; let skipped = 0, failed = 0;
+      for (let i = 0; i < archives.length; i++) {
+        set({ text: "Fetching archives...", done: i, total: archives.length });
+        const data = await getJSON(archives[i], sig);
+        for (const g of data.games) {
+          const me = g.white.username.toLowerCase() === user ? g.white : g.black;
+          const opp = me === g.white ? g.black : g.white;
+          const res = me.result === "win" ? "w" : DRAWS.includes(me.result) ? "d" : LOSSES.includes(me.result) ? "l" : null;
+          if (res) all.push({ opp: opp.username.toLowerCase(), res }); else skipped++;
+        }
+        if (sig.aborted) return;
+        setGames([...all]);
+      }
+      const cache = loadCache(), found: Record<string,string> = {};
+      const unique = [...new Set(all.map(g => g.opp))];
+      const todo = unique.filter(u => { if (cache[u]) { found[u] = cache[u]; return false; } return true; });
+      setCountries({ ...found });
+      let done = unique.length - todo.length, n = 0;
+      const text = "Resolving opponent nationalities";
+      set({ text, done, total: unique.length });
+      await pool(todo, 3, async u => {
+        if (sig.aborted) return;
+        try {
+          const p = await getJSON(`${API}/player/${encodeURIComponent(u)}`, sig);
+          found[u] = cache[u] = p.country?.split("/").pop() || "??";
+        } catch (e: any) {
+          if (sig.aborted) return;
+          found[u] = "??";
+          if (e.missing) cache[u] = "??"; else failed++;
+        }
+        done++;
+        if (++n % 12 === 0 && !sig.aborted) { setCountries({ ...found }); saveCache(cache); }
+        set({ done });
+      });
+      saveCache(cache);
+      if (sig.aborted) return;
+      setCountries({ ...found });
+      const notes = [!all.length && "No games found in this time range.", skipped && `${skipped} games without a standard result were left out.`, failed && `${failed} profiles could not be loaded and count as Unknown. Run the search again to retry them.`];
+      set({ busy: false, note: notes.filter(Boolean).join(" ") });
+    } catch (e: any) {
+      set({ busy: false, error: e.missing ? `No Chess.com player or archive found for “${raw}”. Check the spelling.` : e.message });
+    }
+  }
+  const stop = () => { ctrl.current?.abort(); setStatus(s => ({ ...s, busy: false, note: "Stopped. Results are partial." })); };
+  return { games, countries, status, run, stop };
+}
+
+function aggregate(games: Game[], countries: Record<string,string>) {
+  const out: Record<string,Stat> = {};
+  for (const g of games) {
+    const real = countries[g.opp]; if (!real) continue;
+    const key = UK.includes(real) ? "GB" : real;
+    const s = (out[key] ??= { code: key, p: 0, w: 0, d: 0, l: 0, parts: {} });
+    s.p++; s[g.res]++; s.parts[real] = (s.parts[real] || 0) + 1;
+  }
+  return out;
+}
+
+function useWorld() {
+  const [world, setWorld] = useState<{ features: any[]; iso: Record<string,string>; error?: boolean }>({ features: [], iso: {} });
+  useEffect(() => {
+    Promise.all(["world-atlas@2.0.2/countries-50m.json", "i18n-iso-countries@7.11.0/codes.json"].map(p => fetch("https://cdn.jsdelivr.net/npm/" + p).then(r => r.json())))
+      .then(([topo, codes]) => setWorld({
+        features: topojson.feature(topo, topo.objects.countries).features.filter((f: any) => f.id !== "010"),
+        iso: Object.fromEntries(codes.map((c: string[]) => [c[2], c[0]])),
+      })).catch(() => setWorld({ features: [], iso: {}, error: true }));
+  }, []);
+  return world;
+}
+
+const MODES: [Mode,string,string][] = [["played","Most played","#5d9bd5"],["winrate","Win rate","#81b64c"],["wins","Most wins","#81b64c"],["losses","Nemesis (losses)","#e0574f"]];
+
+function WorldMap({ stats, world, mode, min }: { stats: Record<string,Stat>; world: ReturnType<typeof useWorld>; mode: Mode; min: number }) {
+  const [tip, setTip] = useState<{ x: number; y: number; code: string } | null>(null);
+  const paths = useMemo(() => {
+    if (!world.features.length) return [];
+    const path = d3.geoPath(d3.geoNaturalEarth1().fitSize([960, 470], { type: "FeatureCollection", features: world.features }));
+    return world.features.map((f: any, i: number) => ({ key: i, code: world.iso[f.id], name: f.properties.name, d: path(f) }));
+  }, [world]);
+  const [view, setView] = useState({ k: 1, x: 0, y: 0 });
+  const last = useRef<{ x: number; y: number }>();
+  const clamp = (k: number, x: number, y: number) => ({ k, x: Math.min(0, Math.max(960 * (1 - k), x)), y: Math.min(0, Math.max(470 * (1 - k), y)) });
+  const zoom = (f: number) => setView(v => { const k = Math.min(8, Math.max(1, v.k * f)), r = k / v.k; return clamp(k, 480 - (480 - v.x) * r, 235 - (235 - v.y) * r); });
+  const drag = (e: React.PointerEvent<SVGSVGElement>) => {
+    const from = last.current; if (!from || !e.buttons) return;
+    const scale = 960 / e.currentTarget.clientWidth, dx = (e.clientX - from.x) * scale, dy = (e.clientY - from.y) * scale;
+    last.current = { x: e.clientX, y: e.clientY };
+    setView(v => clamp(v.k, v.x + dx, v.y + dy));
+  };
+  const value = (s: Stat) => mode === "played" ? s.p : mode === "wins" ? s.w : mode === "losses" ? s.l : rate(s);
+  const max = Math.max(1, ...Object.values(stats).map(value));
+  const color = MODES.find(m => m[0] === mode)![2];
+  const fill = (s?: Stat) => {
+    if (!s || (mode === "winrate" && s.p < min)) return "#57534c";
+    const t = mode === "winrate" ? rate(s) / 100 : Math.sqrt(value(s) / max);
+    return value(s) ? `color-mix(in srgb, ${color} ${20 + 80 * t}%, #57534c)` : "#6b665e";
+  };
+  const t = tip && stats[tip.code];
+  return <div className="relative">
+    {world.error && <p className="p-6">The map data did not load. Check your connection and reload. The table still works.</p>}
+    <svg viewBox="0 0 960 470" className="w-full" role="img" aria-label="World map of results by opponent country" onMouseLeave={() => setTip(null)}
+      style={{ touchAction: view.k > 1 ? "none" : "auto", cursor: view.k > 1 ? "grab" : "default" }}
+      onPointerDown={e => (last.current = { x: e.clientX, y: e.clientY })} onPointerMove={drag}>
+      <g transform={`translate(${view.x} ${view.y}) scale(${view.k})`}>
+      {paths.map(p => <path key={p.key} className="c" d={p.d} fill={fill(stats[p.code])} stroke="#262421" strokeWidth=".5" vectorEffect="non-scaling-stroke"
+        onMouseMove={e => setTip({ x: e.clientX, y: e.clientY, code: p.code || p.name })} />)}
+      </g>
+    </svg>
+    <div className="absolute top-2 right-2 flex flex-col gap-1">
+      {([["+", "Zoom in", () => zoom(1.6)], ["−", "Zoom out", () => zoom(1 / 1.6)], ["⟲", "Reset zoom", () => setView({ k: 1, x: 0, y: 0 })]] as const).map(([icon, label, fn]) =>
+        <button key={label} aria-label={label} title={label} onClick={fn} className="field w-9 h-9 !p-0 font-bold">{icon}</button>)}
+    </div>
+    <div className="flex items-center gap-2 text-xs text-stone-400 px-2">
+      <span>{mode === "winrate" ? "0%" : "Fewer"}</span>
+      <span className="h-2 w-32 rounded" style={{ background: `linear-gradient(90deg, color-mix(in srgb, ${color} 20%, #57534c), ${color})` }} />
+      <span>{mode === "winrate" ? "100%" : "More"}</span>
+    </div>
+    {tip && <div className="fixed z-20 pointer-events-none card shadow-2xl border border-stone-500 p-3 text-sm w-64" style={{ left: Math.max(8, Math.min(tip.x + 14, innerWidth - 270)), top: Math.min(tip.y + 14, innerHeight - 140) }}>
+      <div className="font-semibold"><Flag code={tip.code} />{tip.code.length === 2 ? nameOf(tip.code) : tip.code}</div>
+      {t ? <>
+        <div className="text-2xl font-extrabold my-1">{rate(t).toFixed(1)}% <span className="text-xs font-medium">win rate</span></div>
+        <div className="text-xs">Played: {t.p} | Won: {t.w} | Drew: {t.d} | Lost: {t.l}</div>
+        {tip.code === "GB" && <div className="text-xs text-stone-400 mt-1">{Object.entries(t.parts).map(([c, n]) => `${c === "GB" ? "UK flag" : nameOf(c)}: ${n}`).join(", ")}</div>}
+      </> : <div className="text-stone-400 mt-1">No games</div>}
+    </div>}
+  </div>;
+}
+
+function Leaderboard({ rows }: { rows: Stat[] }) {
+  const [q, setQ] = useState("");
+  const [sort, setSort] = useState<{ k: string; dir: number }>({ k: "p", dir: -1 });
+  const val = (s: any) => sort.k === "name" ? nameOf(s.code) : sort.k === "rate" ? rate(s) : s[sort.k];
+  const shown = rows.filter(r => nameOf(r.code).toLowerCase().includes(q.toLowerCase()))
+    .sort((a, b) => { const x = val(a), y = val(b); return (x > y ? 1 : x < y ? -1 : 0) * sort.dir; });
+  const cols = [["name","Country"],["p","Played"],["w","Won"],["l","Lost"],["d","Drew"],["rate","Win %"]];
+  return <section className="card p-4">
+    <div className="flex flex-wrap justify-between gap-3 mb-3">
+      <h2 className="text-lg font-semibold">Leaderboard</h2>
+      <input className="field text-sm" placeholder="Search countries" aria-label="Search countries" value={q} onChange={e => setQ(e.target.value)} />
+    </div>
+    <div className="overflow-auto max-h-[28rem]">
+      <table className="w-full text-sm whitespace-nowrap">
+        <thead className="sticky top-0 bg-[#3c3934]"><tr>{cols.map(([k, label]) => <th key={k} className={k === "name" ? "text-left" : "text-right"} aria-sort={sort.k === k ? (sort.dir > 0 ? "ascending" : "descending") : "none"}>
+          <button className="p-2 font-semibold" onClick={() => setSort(s => ({ k, dir: s.k === k ? -s.dir : k === "name" ? 1 : -1 }))}>{label}{sort.k === k && (sort.dir > 0 ? " ▲" : " ▼")}</button>
+        </th>)}</tr></thead>
+        <tbody>{shown.map(s => <tr key={s.code} className="border-t border-stone-600 hover:bg-white/5 text-right">
+          <td className="p-2 text-left"><Flag code={s.code} />{nameOf(s.code)}</td><td className="p-2">{s.p}</td>
+          <td className="p-2 text-[#81b64c]">{s.w}</td><td className="p-2 text-[#e0574f]">{s.l}</td><td className="p-2 text-[#e6a23c]">{s.d}</td><td className="p-2">{rate(s).toFixed(1)}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+  </section>;
+}
+
+function App() {
+  const [name, setName] = useState("");
+  const [months, setMonths] = useState(3);
+  const [mode, setMode] = useState<Mode>("played");
+  const [min, setMin] = useState(5);
+  const { games, countries, status, run, stop } = useAnalysis();
+  const world = useWorld();
+  const stats = useMemo(() => aggregate(games, countries), [games, countries]);
+  const rows = Object.values(stats);
+  const real = rows.filter(r => !["??","XX","EU"].includes(r.code));
+  const ranked = real.filter(r => r.p >= min).sort((a, b) => rate(b) - rate(a) || b.p - a.p);
+  const lossRate = (s: Stat) => s.l / s.p;
+  const toughest = [...ranked].sort((a, b) => lossRate(b) - lossRate(a) || b.p - a.p)[0];
+  const onMap = new Set(world.features.map(f => world.iso[f.id]));
+  const special = rows.filter(r => !onMap.has(r.code));
+  const total = { w: 0, d: 0, l: 0 }; games.forEach(g => total[g.res]++);
+  const card = (label: string, value: React.ReactNode, sub?: string) => <div className="card p-4"><div className="text-sm text-stone-400">{label}</div><div className="text-2xl font-extrabold truncate">{value}</div><div className="text-xs text-stone-400">{sub}</div></div>;
+  const country = (s?: Stat) => s ? <><Flag code={s.code} />{nameOf(s.code)}</> : "–";
+
+  return <main className="max-w-6xl mx-auto p-4 space-y-4">
+    <header className="space-y-3">
+      <h1 className="text-3xl font-extrabold">♞ Chess Atlas</h1>
+      <div className="flex flex-wrap gap-2">
+        <input className="field flex-1 min-w-[12rem]" placeholder="Chess.com username" aria-label="Chess.com username" value={name} onChange={e => setName(e.target.value)} onKeyDown={e => e.key === "Enter" && name && run(name, months)} />
+        <select className="field" aria-label="Time range" value={months} onChange={e => setMonths(+e.target.value)}>
+          {[3,6,12].map(m => <option key={m} value={m}>Last {m} months</option>)}<option value={0}>All time</option>
+        </select>
+        <button className="rounded-md px-5 font-semibold bg-[#81b64c] text-[#1d2b10] hover:brightness-110 disabled:opacity-50" disabled={!name} onClick={() => run(name, months)}>Analyze</button>
+      </div>
+      {status.busy && <div role="status">
+        <div className="flex justify-between text-sm mb-1"><span>{status.text}{status.total > 0 && ` (${status.done} / ${status.total}${status.text.startsWith("Resolving") ? " unique opponents" : " months"})`}</span><button className="underline" onClick={stop}>Stop</button></div>
+        <div className="h-2 rounded bg-stone-700"><div className="h-2 rounded bg-[#81b64c] transition-all" style={{ width: `${status.total ? (100 * status.done) / status.total : 3}%` }} /></div>
+      </div>}
+      {status.error && <p role="alert" className="card p-3 border-l-4 border-[#ca3431]">{status.error}</p>}
+      {status.note && <p className="text-sm text-[#e6a23c]">{status.note}</p>}
+    </header>
+
+    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {card("Games analyzed", games.length.toLocaleString(), `${total.w} won, ${total.d} drew, ${total.l} lost`)}
+      {card("Countries faced", real.length)}
+      {card("Best country record", country(ranked[0]), ranked[0] && `${rate(ranked[0]).toFixed(1)}% won of ${ranked[0].p}`)}
+      {card("Toughest country record", country(toughest), toughest && `${(100 * lossRate(toughest)).toFixed(1)}% lost of ${toughest.p}`)}
+    </div>
+
+    <section className="card p-3">
+      <div className="flex flex-wrap items-center gap-2 mb-2">
+        {MODES.map(([k, label]) => <button key={k} aria-pressed={mode === k} onClick={() => setMode(k)} className={`px-3 py-1.5 rounded-md text-sm font-semibold ${mode === k ? "bg-[#81b64c] text-[#1d2b10]" : "bg-[#262421]"}`}>{label}</button>)}
+        <label className="text-sm ml-auto">Minimum games for percentages <input type="number" min="1" className="field w-20 !py-1" value={min} onChange={e => setMin(Math.max(1, +e.target.value || 1))} /></label>
+      </div>
+      {!games.length && !status.busy && <p className="text-sm text-stone-400">Enter a username to color the map.</p>}
+      <WorldMap stats={stats} world={world} mode={mode} min={min} />
+      {special.length > 0 && <div className="mt-3">
+        <h3 className="text-sm font-semibold mb-2">Special regions and flags</h3>
+        <div className="flex flex-wrap gap-2">{special.map(s => <span key={s.code} className="bg-[#262421] rounded-md px-2 py-1 text-xs"><Flag code={s.code} />{nameOf(s.code)}: {s.p} played, {s.w}W {s.d}D {s.l}L</span>)}</div>
+      </div>}
+    </section>
+
+    <Leaderboard rows={rows} />
+    <footer className="text-xs text-stone-400 text-center py-4">Independent community tool using the Chess.com Public API. Not affiliated with or endorsed by Chess.com.</footer>
+  </main>;
+}
+ReactDOM.createRoot(document.getElementById("root")!).render(<App />);
+</script>
+  <script>
+    const out = Babel.transform(document.getElementById("app").textContent, { filename: "app.tsx", presets: ["typescript", "react"] });
+    const el = document.createElement("script");
+    el.textContent = "(() => {" + out.code + "})();";
+    document.body.appendChild(el);
+  </script>
+</body>
+
+</html>
