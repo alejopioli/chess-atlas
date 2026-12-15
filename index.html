@@ -60,13 +60,20 @@ const CACHE = "chessAtlas.countries.v1";
 const DRAWS = ["agreed","repetition","stalemate","insufficient","50move","timevsinsufficient"];
 const LOSSES = ["checkmated","timeout","resigned","lose","abandoned","kingofthehill","threecheck","bughousepartnerlose"];
 const UK = ["GB","XE","XS","XW"];
-const NAMES: Record<string,string> = { XX:"International", EU:"European Union", XE:"England", XS:"Scotland", XW:"Wales", XC:"Catalonia", XK:"Kosovo", "??":"Unknown" };
+const NAMES: Record<string,string> = { XX:"International", EU:"European Union", XE:"England", XS:"Scotland", XW:"Wales", XC:"Catalonia", XK:"Kosovo", XA:"Canary Islands", XB:"Basque Country", XG:"Galicia", XO:"Olympic", XP:"Paralympic", XT:"Chinese Taipei", PS:"Palestine", "??":"Unknown" };
 const regions = new Intl.DisplayNames(["en"], { type: "region" });
 const nameOf = (c: string) => { if (NAMES[c]) return NAMES[c]; try { return regions.of(c) || c; } catch { return c; } };
 const rate = (s: Stat) => s.p ? (100 * s.w) / s.p : 0;
 
-const Flag = ({ code }: { code: string }) => /^[A-Z]{2}$/.test(code) && code !== "XX"
-  ? <img className="inline w-6 h-4 object-cover rounded-sm mr-2" alt="" src={`https://flagcdn.com/w40/${({XE:"gb-eng",XS:"gb-sct",XW:"gb-wls",XC:"es-ct"} as any)[code] || code.toLowerCase()}.png`} onError={e => (e.currentTarget.style.visibility = "hidden")} />
+// Regional flags come from flag-icons, everything else from FlagCDN.
+const REGION_FLAGS: Record<string,string> = { XA:"ic", XB:"es-pv", XC:"es-ct", XG:"es-ga" };
+const FLAG_CODES: Record<string,string> = { XE:"gb-eng", XS:"gb-sct", XW:"gb-wls" };
+const flagUrl = (c: string) => REGION_FLAGS[c]
+  ? `https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${REGION_FLAGS[c]}.svg`
+  : `https://flagcdn.com/w40/${FLAG_CODES[c] || c.toLowerCase()}.png`;
+
+const Flag = ({ code }: { code: string }) => /^[A-Z]{2}$/.test(code) && !["XX","XO","XP","XT"].includes(code)
+  ? <img key={code} className="inline w-6 h-4 object-cover rounded-sm mr-2" alt="" src={flagUrl(code)} onError={e => (e.currentTarget.style.visibility = "hidden")} />
   : <span className="inline-block w-6 mr-2">🌐</span>;
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -272,7 +279,14 @@ function App() {
   const [min, setMin] = useState(5);
   const { games, countries, status, run, stop } = useAnalysis();
   const world = useWorld();
-  const stats = useMemo(() => aggregate(games, countries), [games, countries]);
+  // Ask Chess.com for the name of any custom code not listed in NAMES.
+  const [looked, setLooked] = useState(0);
+  useEffect(() => {
+    [...new Set(Object.values(countries))].filter(c => c.startsWith("X") && !NAMES[c]).forEach(c =>
+      fetch(`${API}/country/${c}`).then(r => (r.ok ? r.json() : null))
+        .then(j => { if (j?.name) { NAMES[c] = j.name; setLooked(n => n + 1); } }).catch(() => {}));
+  }, [countries]);
+  const stats = useMemo(() => aggregate(games, countries), [games, countries, looked]);
   const rows = Object.values(stats);
   const real = rows.filter(r => !["??","XX","EU"].includes(r.code));
   const ranked = real.filter(r => r.p >= min).sort((a, b) => rate(b) - rate(a) || b.p - a.p);
